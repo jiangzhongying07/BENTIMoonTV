@@ -79,48 +79,6 @@
     "bdzy": {
       "api": "https://api.apibdzy.com/api.php/provide/vod",
       "name": "百度资源"
-        },
-    "smy": {
-      "api": "https://api.1080zyku.com/inc/apijson.php",
-      "name": "神马云"
-      },
-    "AIvin": {
-      "api": "http://lbapiby.com/api.php/provide/vod",
-      "name": "AV-AIvin"
-      },
-    "91md": {
-      "api": "https://91md.me/api.php/provide/vod",
-      "name": "AV-91麻豆"
-      },
-    "hyzy": {
-      "api": "https://www.huyaapi.com/api.php/provide/vod",
-      "name": "虎牙资源"
-      },
-    "JKUN": {
-      "api": "https://jkunzyapi.com/api.php/provide/vod",
-      "name": "AV-JKUN资源"
-      },
-    "souav": {
-      "api": "https://api.souavzy.vip/api.php/provide/vod",
-      "name": "AV-souav资源"
-      },
-    "lbzy": {
-      "api": "https://lbapi9.com/api.php/provide/vod",
-      "name": "AV-乐播资源"
-      },
-    "askzy": {
-      "api": "https://aosikazy.com/api.php/provide/vod",
-      "name": "AV-奥斯卡资源"
-      },
-    "nxxzy": {
-      "api": "https://Naixxzy.com/api.php/provide/vod",
-      "name": "AV-奶香香"
-      },
-    "slzy": {
-      "api": "https://slapibf.com/api.php/provide/vod",
-      "name": "AV-森林资源"
     }
   }
 }
-
-

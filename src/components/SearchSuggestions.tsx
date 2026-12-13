@@ -11,7 +11,6 @@ interface SearchSuggestionsProps {
 
 interface SuggestionItem {
   text: string;
-  type: 'exact' | 'related' | 'suggestion';
 }
 
 export default function SearchSuggestions({
@@ -22,6 +21,7 @@ export default function SearchSuggestions({
 }: SearchSuggestionsProps) {
   const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(-1);
+  const [isEnabled, setIsEnabled] = useState<boolean>(true);
   const containerRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -33,62 +33,105 @@ export default function SearchSuggestions({
     }
     const controller = new AbortController();
     abortControllerRef.current = controller;
-  
+
     try {
       const response = await fetch(
         `/api/search/suggestions?q=${encodeURIComponent(searchQuery)}`,
         { signal: controller.signal }
       );
-  
-      if (!response.body) return;
-  
+
+      if (!response.ok || !response.body) return;
+
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
       let done = false;
-  
+
       while (!done) {
         const { value, done: readerDone } = await reader.read();
+        if (controller.signal.aborted) return;
         done = readerDone;
         if (done) break;
-  
+
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
-  
+
         for (const line of lines) {
           if (!line.trim()) continue;
           try {
             const parsed = JSON.parse(line);
             if (parsed.suggestions && Array.isArray(parsed.suggestions)) {
-              setSuggestions((prev) => [
-                ...prev,
-                ...parsed.suggestions.map((s: any) => ({
-                  text: s.text,
-                  type: s.type || 'related',
-                })),
-              ]);
+              const incoming = (parsed.suggestions as unknown[]).filter(
+                (s): s is SuggestionItem =>
+                  !!s &&
+                  typeof s === 'object' &&
+                  typeof (s as SuggestionItem).text === 'string'
+              );
+              setSuggestions((prev) =>
+                Array.from(
+                  new Map(
+                    [...prev, ...incoming].map((s) => [s.text, s])
+                  ).values()
+                ).slice(0, 20)
+              );
             }
           } catch (err) {
+            // eslint-disable-next-line no-console
             console.error('解析流式数据失败', err);
           }
         }
       }
     } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') return;
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError')
+      )
+        return;
       setSuggestions([]);
       setSelectedIndex(-1);
     }
   }, []);
-  
+
+  // 加载搜索建议设置
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const savedEnableSearchSuggestions = localStorage.getItem(
+        'enableSearchSuggestions'
+      );
+      if (savedEnableSearchSuggestions !== null) {
+        setIsEnabled(savedEnableSearchSuggestions === 'true');
+      }
+
+      // 监听设置变化事件，实现实时更新
+      const handleSettingsChange = (event: Event) => {
+        const customEvent = event as CustomEvent<{
+          enableSearchSuggestions: boolean;
+        }>;
+        if (customEvent.detail?.enableSearchSuggestions !== undefined) {
+          setIsEnabled(customEvent.detail.enableSearchSuggestions);
+        }
+      };
+
+      window.addEventListener('searchSettingsChanged', handleSettingsChange);
+
+      return () => {
+        window.removeEventListener(
+          'searchSettingsChanged',
+          handleSettingsChange
+        );
+      };
+    }
+  }, []);
 
   // 防抖触发
   const debouncedFetchSuggestions = useCallback(
     (searchQuery: string) => {
       if (debounceTimer.current) clearTimeout(debounceTimer.current);
       debounceTimer.current = setTimeout(() => {
-        if (searchQuery.trim() && isVisible) {
+        if (searchQuery.trim() && isVisible && isEnabled) {
           setSuggestions([]); // 新查询清空旧数据
+          setSelectedIndex(-1);
           fetchSuggestionsFromAPI(searchQuery);
         } else {
           setSuggestions([]);
@@ -96,11 +139,11 @@ export default function SearchSuggestions({
         }
       }, 300);
     },
-    [isVisible, fetchSuggestionsFromAPI]
+    [isVisible, isEnabled, fetchSuggestionsFromAPI]
   );
 
   useEffect(() => {
-    if (!query.trim() || !isVisible) {
+    if (!query.trim() || !isVisible || !isEnabled) {
       setSuggestions([]);
       setSelectedIndex(-1);
       return;
@@ -111,7 +154,7 @@ export default function SearchSuggestions({
       if (debounceTimer.current) clearTimeout(debounceTimer.current);
       if (abortControllerRef.current) abortControllerRef.current.abort();
     };
-  }, [query, isVisible, debouncedFetchSuggestions]);
+  }, [query, isVisible, isEnabled, debouncedFetchSuggestions]);
 
   // 键盘导航
   useEffect(() => {
@@ -165,12 +208,12 @@ export default function SearchSuggestions({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [isVisible, onClose]);
 
-  if (!isVisible || suggestions.length === 0) return null;
+  if (!isVisible || !isEnabled || suggestions.length === 0) return null;
 
   return (
     <div
       ref={containerRef}
-      className="absolute top-full left-0 right-0 z-50 mt-1 bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-200 dark:border-gray-700 max-h-80 overflow-y-auto"
+      className='absolute top-full left-0 right-0 z-50 mt-1 bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-200 dark:border-gray-700 max-h-80 overflow-y-auto'
     >
       {suggestions.map((suggestion, index) => (
         <button
@@ -181,7 +224,7 @@ export default function SearchSuggestions({
             selectedIndex === index ? 'bg-gray-100 dark:bg-gray-700' : ''
           }`}
         >
-          <span className="flex-1 text-sm text-gray-700 dark:text-gray-300 truncate">
+          <span className='flex-1 text-sm text-gray-700 dark:text-gray-300 truncate'>
             {suggestion.text}
           </span>
         </button>

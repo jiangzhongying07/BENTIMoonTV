@@ -1,11 +1,18 @@
 /* eslint-disable react-hooks/exhaustive-deps, @typescript-eslint/no-explicit-any */
 'use client';
 
-import { ChevronUp, RotateCcw,Search, X } from 'lucide-react';
-import { useRouter, useSearchParams } from 'next/navigation';
-import { Suspense, useMemo } from 'react';
-import { useEffect,useRef, useState } from 'react';
+import { ChevronUp, Search, X } from 'lucide-react';
+import { useSearchParams } from 'next/navigation';
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 
+import { getSearchConcurrency } from '@/lib/concurrency';
 import {
   addSearchHistory,
   clearSearchHistory,
@@ -13,6 +20,7 @@ import {
   getSearchHistory,
   subscribeToDataUpdates,
 } from '@/lib/db.client';
+import { matchesSearchTitle } from '@/lib/search-title';
 import { SearchResult } from '@/lib/types';
 import { getRequestTimeout } from '@/lib/utils';
 
@@ -23,19 +31,32 @@ import SearchSuggestions from '@/components/SearchSuggestions';
 import SourceSelector from '@/components/SourceSelector';
 import VideoCard from '@/components/VideoCard';
 
-
 function SearchPageClient() {
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
   const [showBackToTop, setShowBackToTop] = useState(false);
 
-  const router = useRouter();
   const searchParams = useSearchParams();
   const [searchQuery, setSearchQuery] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [showResults, setShowResults] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
-  const [failedSources, setFailedSources] = useState<{ name: string; key: string; error: string }[]>([]);
+  const [failedSources, setFailedSources] = useState<
+    { name: string; key: string; error: string }[]
+  >([]);
+  const [selectedHistoryItem, setSelectedHistoryItem] = useState<string | null>(
+    null
+  );
+  const historyRef = useRef<HTMLDivElement>(null);
+  const [hasResetOnEmptyParams, setHasResetOnEmptyParams] = useState(true);
+
+  // 分页加载相关状态
+  const [displayedExactCount, setDisplayedExactCount] = useState(20); // 初始显示20个精确匹配结果
+  const [displayedOthersCount, setDisplayedOthersCount] = useState(20); // 初始显示20个其他结果
+  const loadingMoreExactRef = useRef<HTMLDivElement>(null);
+  const loadingMoreOthersRef = useRef<HTMLDivElement>(null);
+  const observerExactRef = useRef<IntersectionObserver | null>(null);
+  const observerOthersRef = useRef<IntersectionObserver | null>(null);
 
   // 筛选状态 - 从 URL 参数初始化，如果没有URL参数则从保存的源读取
   const [searchSources, setSearchSources] = useState<string[]>(() => {
@@ -43,7 +64,7 @@ function SearchPageClient() {
     if (sources) {
       return sources.split(',');
     }
-    
+
     // 如果没有URL参数，检查是否有保存的源
     if (typeof window !== 'undefined') {
       const savedSources = localStorage.getItem('savedSources');
@@ -51,11 +72,12 @@ function SearchPageClient() {
         try {
           return JSON.parse(savedSources);
         } catch (error) {
+          // eslint-disable-next-line no-console
           console.error('Failed to parse saved sources:', error);
         }
       }
     }
-    
+
     return [];
   });
   const [selectedTitles, setSelectedTitles] = useState<string[]>(() => {
@@ -74,7 +96,19 @@ function SearchPageClient() {
   });
   // 新增状态：记录当前展开的筛选框
   const [openFilter, setOpenFilter] = useState<string | null>(null);
-
+  // 排序状态：字段与顺序（默认：按源数量，倒序）
+  const [sortField, setSortField] = useState<'sources' | 'year' | 'episodes'>(
+    () => {
+      const sf = searchParams.get('sort');
+      return sf === 'sources' || sf === 'episodes' || sf === 'year'
+        ? sf
+        : 'sources';
+    }
+  );
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>(() => {
+    const so = searchParams.get('order');
+    return so === 'asc' ? 'asc' : 'desc';
+  });
 
   const [viewMode, setViewMode] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
@@ -98,14 +132,16 @@ function SearchPageClient() {
     searchResults.forEach((item) => {
       // 使用标准化的标题（移除多余空格但保留单词间的单个空格）作为聚合键的一部分
       const normalizedTitle = item.title.trim().replace(/\s+/g, ' ');
-      const key = `${normalizedTitle}-${item.year || 'unknown'}-${item.episodes.length === 1 ? 'movie' : 'tv'}`;
+      const key = `${normalizedTitle}-${item.year || 'unknown'}-${
+        item.episodes.length === 1 ? 'movie' : 'tv'
+      }`;
       const arr = map.get(key) || [];
       arr.push(item);
       map.set(key, arr);
     });
     return Array.from(map.entries()).sort((a, b) => {
-      const aExactMatch = a[1][0].title.toLowerCase().includes(searchQuery.trim().toLowerCase());
-      const bExactMatch = b[1][0].title.toLowerCase().includes(searchQuery.trim().toLowerCase());
+      const aExactMatch = matchesSearchTitle(a[1][0].title, searchQuery);
+      const bExactMatch = matchesSearchTitle(b[1][0].title, searchQuery);
       if (aExactMatch && !bExactMatch) return -1;
       if (!aExactMatch && bExactMatch) return 1;
 
@@ -116,34 +152,149 @@ function SearchPageClient() {
       if (bYear === 'unknown') return 1;
       return aYear > bYear ? -1 : 1;
     });
-  }, [searchResults]);
+  }, [searchResults, searchQuery]);
 
   // 用于筛选后的聚合结果，保证类型安全
   const filteredAggregatedResults: [string, SearchResult[]][] = useMemo(() => {
     return aggregatedResults
-      .filter(([key, group]) => {
+      .filter(([_key, group]) => {
         // 来源筛选：如果没有选择任何来源（filterSources.length === 0），默认显示全部；如果选择了来源，只保留包含至少一个选中来源的影片组
-        const sourceMatch = filterSources.length === 0 ||
-          group.some(item => filterSources.includes(item.source_name));
+        const sourceMatch =
+          filterSources.length === 0 ||
+          group.some((item) => filterSources.includes(item.source_name));
         // 标题筛选：如果选择了标题，只保留标题匹配的影片组
-        const titleMatch = selectedTitles.length === 0 ||
+        const titleMatch =
+          selectedTitles.length === 0 ||
           selectedTitles.includes(group[0].title);
         // 年份筛选：如果选择了年份，只保留年份匹配的影片组
-        const yearMatch = selectedYears.length === 0 ||
-          selectedYears.includes(group[0].year);
+        const yearMatch =
+          selectedYears.length === 0 || selectedYears.includes(group[0].year);
         return sourceMatch && titleMatch && yearMatch;
       })
       .map(([key, group]) => {
         // 在组内也进行筛选，确保组内每个项目都符合筛选条件
         const filteredGroup = group.filter((item) => {
-          const titleMatch = selectedTitles.length === 0 || selectedTitles.includes(item.title);
-          const yearMatch = selectedYears.length === 0 || selectedYears.includes(item.year);
+          const titleMatch =
+            selectedTitles.length === 0 || selectedTitles.includes(item.title);
+          const yearMatch =
+            selectedYears.length === 0 || selectedYears.includes(item.year);
           return titleMatch && yearMatch;
         });
         return [key, filteredGroup] as [string, SearchResult[]];
       })
       .filter(([_, group]) => group.length > 0);
   }, [aggregatedResults, filterSources, selectedTitles, selectedYears]);
+
+  // 返回两个数组：exact 和 others
+  const sortedAggregatedResults: {
+    exact: [string, SearchResult[]][];
+    others: [string, SearchResult[]][];
+  } = useMemo(() => {
+    const aggregateMode = viewMode;
+    const groups: [string, SearchResult[]][] = aggregateMode
+      ? filteredAggregatedResults
+      : searchResults
+          .filter(
+            (item) =>
+              (filterSources.length === 0 ||
+                filterSources.includes(item.source_name)) &&
+              (selectedTitles.length === 0 ||
+                selectedTitles.includes(item.title)) &&
+              (selectedYears.length === 0 || selectedYears.includes(item.year))
+          )
+          .map((item) => [
+            `${item.title}-${item.year}-${item.source_name}`,
+            [item],
+          ]);
+
+    const query = (searchParams.get('q') ?? '').trim().toLowerCase();
+    const isExact = (group: SearchResult[]) =>
+      matchesSearchTitle(group[0].title, query);
+
+    const getYearValue = (group: SearchResult[]) => {
+      const y = group[0].year;
+      if (!y || y === 'unknown') return null;
+      const n = Number(y);
+      return Number.isNaN(n) ? null : n;
+    };
+
+    const getSourcesCount = (group: SearchResult[]) => group.length;
+    const getEpisodesCount = (group: SearchResult[]) => {
+      let maxEpisodes = 0;
+      for (const item of group) {
+        const count = Array.isArray(item.episodes) ? item.episodes.length : 0;
+        if (count > maxEpisodes) maxEpisodes = count;
+      }
+      return maxEpisodes;
+    };
+
+    const valueOf = (group: SearchResult[]) => {
+      switch (sortField) {
+        case 'sources':
+          return getSourcesCount(group);
+        case 'episodes':
+          return getEpisodesCount(group);
+        case 'year':
+        default:
+          return getYearValue(group);
+      }
+    };
+
+    const compare = (
+      a: [string, SearchResult[]],
+      b: [string, SearchResult[]]
+    ) => {
+      const aVal = valueOf(a[1]);
+      const bVal = valueOf(b[1]);
+      const aIsNull = aVal === null || aVal === undefined;
+      const bIsNull = bVal === null || bVal === undefined;
+      if (aIsNull && !bIsNull) return 1;
+      if (!aIsNull && bIsNull) return -1;
+      if (aIsNull && bIsNull) return 0;
+
+      if ((aVal as number) < (bVal as number))
+        return sortOrder === 'asc' ? -1 : 1;
+      if ((aVal as number) > (bVal as number))
+        return sortOrder === 'asc' ? 1 : -1;
+
+      return a[1][0].title.localeCompare(b[1][0].title);
+    };
+
+    const exact: [string, SearchResult[]][] = [];
+    const others: [string, SearchResult[]][] = [];
+    for (const item of groups) {
+      (isExact(item[1]) ? exact : others).push(item);
+    }
+    exact.sort(compare);
+    others.sort(compare);
+
+    return { exact, others };
+  }, [
+    filteredAggregatedResults,
+    searchResults,
+    sortField,
+    sortOrder,
+    searchQuery,
+    viewMode,
+    filterSources,
+    selectedTitles,
+    selectedYears,
+    searchParams,
+  ]);
+
+  // 分页显示的结果
+  const displayedExactResults = useMemo(() => {
+    return sortedAggregatedResults.exact.slice(0, displayedExactCount);
+  }, [sortedAggregatedResults.exact, displayedExactCount]);
+
+  const displayedOthersResults = useMemo(() => {
+    return sortedAggregatedResults.others.slice(0, displayedOthersCount);
+  }, [sortedAggregatedResults.others, displayedOthersCount]);
+
+  const hasMoreExact =
+    sortedAggregatedResults.exact.length > displayedExactCount;
+  const hasMoreOthers =
+    sortedAggregatedResults.others.length > displayedOthersCount;
 
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -159,24 +310,29 @@ function SearchPageClient() {
       setShowResults(true);
 
       const params = new URLSearchParams({ q: query.trim() });
-      if (!streamEnabled) params.set('stream', '0');
-      
+      params.set('stream', streamEnabled ? '1' : '0');
+
       // 添加选中的搜索源到请求参数
       if (searchSources.length > 0) {
         params.set('sources', searchSources.join(','));
       }
 
-      // 添加超时时间参数
+      // 添加超时时间与并发数参数
       const timeoutSeconds = getRequestTimeout();
       params.set('timeout', timeoutSeconds.toString());
+      params.set('concurrency', getSearchConcurrency().toString());
 
       const response = await fetch(`/api/search?${params.toString()}`, {
         signal: controller.signal,
       });
+      if (!response.ok)
+        throw new Error(`Search request failed: ${response.status}`);
+      if (controller.signal.aborted) return;
 
       if (!streamEnabled) {
         const json = await response.json();
-        setSearchResults(json.aggregatedResults || []);
+        if (controller.signal.aborted) return;
+        setSearchResults(json.results || []);
         setFailedSources(json.failedSources || []);
         setIsLoading(false);
       } else {
@@ -189,6 +345,7 @@ function SearchPageClient() {
 
         while (!done) {
           const { value, done: readerDone } = await reader.read();
+          if (controller.signal.aborted) return;
           done = readerDone;
 
           if (value) {
@@ -218,7 +375,8 @@ function SearchPageClient() {
         if (buffer.trim()) {
           try {
             const json = JSON.parse(buffer);
-            if (json.pageResults) setSearchResults((prev) => [...prev, ...json.pageResults]);
+            if (json.pageResults)
+              setSearchResults((prev) => [...prev, ...json.pageResults]);
             if (json.failedSources) setFailedSources(json.failedSources);
           } catch {
             //
@@ -228,20 +386,29 @@ function SearchPageClient() {
         setIsLoading(false);
       }
     } catch (err: any) {
-      if (err.name === 'AbortError') return;
+      if (controller.signal.aborted || err.name === 'AbortError') return;
+      // eslint-disable-next-line no-console
       console.error('搜索失败', err);
       setSearchResults([]);
+    } finally {
+      if (
+        abortControllerRef.current === controller &&
+        !controller.signal.aborted
+      ) {
+        setIsLoading(false);
+      }
     }
   };
 
-  // 搜索历史、滚动监听
+  // 初始化：搜索历史、滚动监听
   useEffect(() => {
-    !searchParams.get('q') && document.getElementById('searchInput')?.focus();
     getSearchHistory().then(setSearchHistory);
-    const unsubscribe = subscribeToDataUpdates('searchHistoryUpdated', setSearchHistory);
+    const unsubscribe = subscribeToDataUpdates(
+      'searchHistoryUpdated',
+      setSearchHistory
+    );
     const handleScroll = () => {
       setShowBackToTop((document.body.scrollTop || 0) > 300);
-      setOpenFilter(null);
     };
     document.body.addEventListener('scroll', handleScroll, { passive: true });
     return () => {
@@ -250,54 +417,209 @@ function SearchPageClient() {
     };
   }, []);
 
-  // URL 搜索变化
+  // 设置滚动监听，实现分页加载 - 精确匹配结果
   useEffect(() => {
-    const query = searchParams.get('q');
-    if (query) {
-      setSearchQuery(query);
-      
-      fetchSearchResults(query);
-      setShowSuggestions(false);
-      addSearchHistory(query);
-    } else {
-      setShowResults(false);
-      setShowSuggestions(false);
+    if (!loadingMoreExactRef.current || isLoading || !hasMoreExact) {
+      return;
     }
-  }, [searchParams]);
+
+    // 清理旧的观察者
+    if (observerExactRef.current) {
+      observerExactRef.current.disconnect();
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0].isIntersecting && hasMoreExact) {
+          setDisplayedExactCount((prev) => prev + 20);
+        }
+      },
+      {
+        threshold: 0.1,
+        rootMargin: '200px', // 提前200px开始加载，提供更流畅的体验
+      }
+    );
+
+    observer.observe(loadingMoreExactRef.current);
+    observerExactRef.current = observer;
+
+    return () => {
+      if (observerExactRef.current) {
+        observerExactRef.current.disconnect();
+      }
+    };
+  }, [hasMoreExact, isLoading]);
+
+  // 设置滚动监听，实现分页加载 - 其他结果
+  useEffect(() => {
+    if (
+      !loadingMoreOthersRef.current ||
+      isLoading ||
+      !hasMoreOthers ||
+      hasMoreExact
+    ) {
+      // 如果还有精确匹配结果未加载完，不监听其他结果
+      return;
+    }
+
+    // 清理旧的观察者
+    if (observerOthersRef.current) {
+      observerOthersRef.current.disconnect();
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0].isIntersecting && hasMoreOthers && !hasMoreExact) {
+          setDisplayedOthersCount((prev) => prev + 20);
+        }
+      },
+      {
+        threshold: 0.1,
+        rootMargin: '200px', // 提前200px开始加载，提供更流畅的体验
+      }
+    );
+
+    observer.observe(loadingMoreOthersRef.current);
+    observerOthersRef.current = observer;
+
+    return () => {
+      if (observerOthersRef.current) {
+        observerOthersRef.current.disconnect();
+      }
+    };
+  }, [hasMoreExact, hasMoreOthers, isLoading]);
+
+  // 提取当前的查询参数 q 和 sources
+  const currentQuery = useMemo(() => searchParams.get('q'), [searchParams]);
+  const currentSources = useMemo(
+    () => searchParams.get('sources'),
+    [searchParams]
+  );
+
+  // 监听查询变化时重置分页
+  useEffect(() => {
+    if (currentQuery) {
+      setDisplayedExactCount(20);
+      setDisplayedOthersCount(20);
+    }
+  }, [currentQuery]);
+
+  // 统一的“清空筛选”逻辑：既供筛选面板的“清空筛选”按钮使用，
+  // 也用于切换查询时自动清理上一次搜索遗留的筛选条件。
+  const handleClearFilters = useCallback(() => {
+    setFilterSources([]);
+    setSelectedTitles([]);
+    setSelectedYears([]);
+    setOpenFilter(null);
+  }, []);
+
+  // 查询变化时清空上一次搜索遗留的结果筛选条件。
+  // 否则旧的来源/标题/年份筛选可能把新结果全部过滤掉，页面会误显示“未找到相关结果”。
+  // 首次渲染不触发，URL 中携带的筛选参数（分享链接）仍然生效。
+  const filterQueryRef = useRef<string | null>(currentQuery);
+  useEffect(() => {
+    if (filterQueryRef.current === currentQuery) return;
+    filterQueryRef.current = currentQuery;
+    handleClearFilters();
+  }, [currentQuery, handleClearFilters]);
+
+  // 同步搜索源配置（当 sources 参数变化时）
+  // 内容一致时保持原数组引用，避免多余的渲染与 URL 回写
+  useEffect(() => {
+    if (!currentSources) return;
+    const nextSources = currentSources.split(',');
+    setSearchSources((prev) =>
+      prev.length === nextSources.length &&
+      prev.every((source, index) => source === nextSources[index])
+        ? prev
+        : nextSources
+    );
+  }, [currentSources]);
+
+  // 监听查询参数 q 的变化并触发搜索（只在 q 变化时触发）
+  useEffect(() => {
+    if (currentQuery) {
+      // 触发搜索
+      setSearchQuery(currentQuery);
+      setIsLoading(true);
+      setShowResults(true);
+      fetchSearchResults(currentQuery);
+    } else {
+      // 没有搜索参数时，聚焦输入框
+      document.getElementById('searchInput')?.focus();
+    }
+    return () => abortControllerRef.current?.abort();
+  }, [currentQuery]); // 只依赖查询参数 q，仅在 q 变化时触发
+
+  // 监听URL参数变化，当URL变为无参数时重新挂载组件（只执行一次）
+  useEffect(() => {
+    const urlQuery = searchParams.get('q');
+    // 如果之前有搜索参数但现在没有了，说明URL变成了无参数状态，且尚未执行过重置
+    if (!urlQuery && !hasResetOnEmptyParams) {
+      // 重置状态，模拟组件重新挂载
+      setShowResults(false);
+      setHasResetOnEmptyParams(true);
+    } else if (urlQuery) {
+      // 当有搜索参数时，重置标志位，以便下次可以再次触发
+      setHasResetOnEmptyParams(false);
+    }
+  }, [searchParams, hasResetOnEmptyParams]);
+
+  // 点击空白处取消高亮
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (
+        historyRef.current &&
+        !historyRef.current.contains(e.target as Node)
+      ) {
+        setSelectedHistoryItem(null);
+      }
+    };
+    document.addEventListener('click', handleClickOutside);
+    return () => document.removeEventListener('click', handleClickOutside);
+  }, []);
 
   // 更新筛选状态到 URL
+  // 显式依赖所有参与序列化的状态，且写入前先比较当前 URL，
+  // 避免 replaceState 触发 searchParams 更新后反复执行。
   useEffect(() => {
-    const params = new URLSearchParams(searchParams);
-    
+    if (!currentQuery) return;
+
+    const params = new URLSearchParams();
+    params.set('q', currentQuery);
     if (searchSources.length > 0) {
       params.set('sources', searchSources.join(','));
-    } else {
-      params.delete('sources');
     }
-    
     if (filterSources.length > 0) {
       params.set('filter_sources', filterSources.join(','));
-    } else {
-      params.delete('filter_sources');
     }
-    
     if (selectedTitles.length > 0) {
       params.set('titles', selectedTitles.join(','));
-    } else {
-      params.delete('titles');
     }
-    
     if (selectedYears.length > 0) {
       params.set('years', selectedYears.join(','));
-    } else {
-      params.delete('years');
     }
-    
-    // 只在有搜索查询时才更新 URL
-    if (searchParams.get('q')) {
-      window.history.replaceState({}, '', `/search?${params.toString()}`);
+    if (sortField) {
+      params.set('sort', sortField);
     }
-  }, [filterSources, selectedTitles, selectedYears, searchParams]); // 移除 selectedSources 依赖，避免选择搜索源时触发重新搜索
+    if (sortOrder) {
+      params.set('order', sortOrder);
+    }
+
+    const nextUrl = `/search?${params.toString()}`;
+    if (nextUrl === `${window.location.pathname}${window.location.search}`) {
+      return;
+    }
+    window.history.replaceState({}, '', nextUrl);
+  }, [
+    currentQuery,
+    searchSources,
+    filterSources,
+    selectedTitles,
+    selectedYears,
+    sortField,
+    sortOrder,
+  ]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value;
@@ -309,17 +631,15 @@ function SearchPageClient() {
     if (searchQuery.trim()) setShowSuggestions(true);
   };
 
-  const handleSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = searchQuery.trim().replace(/\s+/g, ' ');
+  const handleSearch = (e?: React.FormEvent, query?: string) => {
+    if (e) e.preventDefault(); // 如果是表单触发，阻止默认行为
+    const trimmed = (query ?? searchQuery).trim().replace(/\s+/g, ' ');
     if (!trimmed) return;
-    setSearchQuery(trimmed);
-    setIsLoading(true);
-    setShowResults(true);
+
     setShowSuggestions(false);
-    fetchSearchResults(trimmed);
+    // 仅用户主动提交时写入搜索历史，避免前进/后退或直接打开链接污染历史
     addSearchHistory(trimmed);
-    // 更新URL包含选中的搜索源和超时时间
+    // 更新URL，由useEffect监听触发搜索
     const urlParams = new URLSearchParams();
     urlParams.set('q', trimmed);
     if (searchSources.length > 0) {
@@ -332,13 +652,9 @@ function SearchPageClient() {
   };
 
   const handleSuggestionSelect = (suggestion: string) => {
-    setSearchQuery(suggestion);
     setShowSuggestions(false);
-    setIsLoading(true);
-    setShowResults(true);
-    fetchSearchResults(suggestion);
     addSearchHistory(suggestion);
-    // 更新URL包含选中的搜索源和超时时间
+    // 更新URL，由useEffect监听触发搜索
     const urlParams = new URLSearchParams();
     urlParams.set('q', suggestion);
     if (searchSources.length > 0) {
@@ -359,18 +675,29 @@ function SearchPageClient() {
   };
 
   // 生成筛选选项
-  const sourceOptions = Array.from(new Set(searchResults.map((r) => r.source_name))).sort();
-  const titleOptions = Array.from(new Set(searchResults.map((r) => r.title))).sort();
-  const yearOptions = Array.from(new Set(searchResults.map((r) => r.year))).sort();
+  const sourceOptions = Array.from(
+    new Set(searchResults.map((r) => r.source_name))
+  ).sort();
+  const titleOptions = Array.from(
+    new Set(searchResults.map((r) => r.title))
+  ).sort();
+  const yearOptions = Array.from(
+    new Set(searchResults.map((r) => r.year))
+  ).sort();
+
+  // 处理排序字段变化的包装函数
+  const handleSortFieldChange = (field: string) => {
+    setSortField(field as 'sources' | 'year' | 'episodes');
+  };
 
   return (
-    <PageLayout activePath="/search">
-      <div className="px-4 sm:px-10 py-4 sm:py-8 overflow-visible mb-10">
-        {/* 搜索框和搜索源选择器 - 作为一个整体 */}
-        <div className="mb-4 max-w-2xl mx-auto">
-          <div className="flex items-center">
+    <PageLayout activePath='/search'>
+      <div className='px-4 sm:px-10 py-4 sm:py-8 overflow-visible mb-10'>
+        {/* 移动端搜索框和搜索源选择器 */}
+        <div className='mb-7 max-w-2xl mx-auto md:hidden'>
+          <div className='flex items-center'>
             {/* 搜索源选择器 - 在搜索框左侧，作为一个整体 */}
-            <div className="flex-shrink-0">
+            <div className='flex-shrink-0'>
               <SourceSelector
                 selectedSources={searchSources}
                 onChange={setSearchSources}
@@ -378,206 +705,323 @@ function SearchPageClient() {
                 setOpenFilter={setOpenFilter}
               />
             </div>
-            
+
             {/* 搜索框 */}
-            <form onSubmit={handleSearch} className="flex-1 relative">
-              <Search className="absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-gray-400 dark:text-gray-500" />
+            <form onSubmit={handleSearch} className='flex-1 relative'>
+              <Search className='absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-gray-400 dark:text-gray-500' />
               <input
-                id="searchInput"
-                type="text"
+                id='searchInput'
+                type='text'
                 value={searchQuery}
                 onChange={handleInputChange}
                 onFocus={handleInputFocus}
-                placeholder="搜索电影、电视剧..."
-                className="w-full h-12 rounded-r-lg rounded-l-none bg-gray-50/80 py-3 pl-10 pr-4 text-base text-gray-700 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-green-400 focus:bg-white border border-gray-200/50 border-l-0 shadow-sm dark:bg-gray-800 dark:text-gray-300 dark:placeholder-gray-500 dark:focus:bg-gray-700 dark:border-gray-700 dark:border-l-0"
+                placeholder='搜索电影、电视剧...'
+                className='w-full h-12 rounded-r-lg rounded-l-none bg-gray-50/80 py-3 pl-10 pr-4 text-base text-gray-700 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-green-400 focus:bg-white border border-gray-200/50 border-l-0 shadow-sm dark:bg-gray-800 dark:text-gray-300 dark:placeholder-gray-500 dark:focus:bg-gray-700 dark:border-gray-700 dark:border-l-0'
               />
 
-              <SearchSuggestions query={searchQuery} isVisible={showSuggestions} onSelect={handleSuggestionSelect} onClose={() => setShowSuggestions(false)} />
+              <SearchSuggestions
+                query={searchQuery}
+                isVisible={showSuggestions}
+                onSelect={handleSuggestionSelect}
+                onClose={() => setShowSuggestions(false)}
+              />
             </form>
           </div>
         </div>
 
-        {/* 筛选组件弹窗 */}
-        {showResults && searchResults.length > 0 && (
-          <div className="flex gap-4 flex-wrap mb-6 max-w-[95%] mx-auto">
-          <FilterOptions
-            title="来源"
-            options={sourceOptions}
-            selectedOptions={filterSources}
-            onChange={setFilterSources}
-            openFilter={openFilter}
-            setOpenFilter={setOpenFilter}
-          />
-          <FilterOptions
-            title="标题"
-            options={titleOptions}
-            selectedOptions={selectedTitles}
-            onChange={setSelectedTitles}
-            openFilter={openFilter}
-            setOpenFilter={setOpenFilter}
-          />
-          <FilterOptions
-            title="年份"
-            options={yearOptions}
-            selectedOptions={selectedYears}
-            onChange={setSelectedYears}
-            openFilter={openFilter}
-            setOpenFilter={setOpenFilter}
-          />
-          
-          {/* 全局清空筛选按钮 - 只清空标题、年份和来源筛选，不包含搜索源 */}
-          {(filterSources.length > 0 || selectedTitles.length > 0 || selectedYears.length > 0) && (
-            <div className="flex items-center bg-gray-200 dark:bg-gray-700 rounded-lg overflow-hidden mr-2 mb-2">
-              <button
-                onClick={() => {
-                  setFilterSources([]);
-                  setSelectedTitles([]);
-                  setSelectedYears([]);
-                }}
-                className="flex items-center gap-1 px-3 py-2 text-sm font-medium hover:bg-gray-300 dark:hover:bg-gray-600 transition-colors"
-                title="清空所有筛选条件"
-              >
-                <RotateCcw className="w-4 h-4" />
-                清空筛选
-              </button>
-            </div>
-          )}
-          </div>
-        )}
-
-
         {/* 搜索结果 */}
-        <div className="max-w-[95%] mx-auto mt-4 overflow-visible">
+        <div className='max-w-[95%] mx-auto overflow-visible'>
           {isLoading ? (
-            <div className="flex justify-center items-center h-40">
-              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-green-500"></div>
+            <div className='flex justify-center items-center h-40'>
+              <div className='animate-spin rounded-full h-8 w-8 border-b-2 border-green-500'></div>
             </div>
           ) : showResults ? (
-          <section className="mb-12">
-            <div className="mb-8 flex items-center justify-between">
-              <div className="flex items-center gap-4">
-                <h2 className="text-xl font-bold text-gray-800 dark:text-gray-200">搜索结果</h2>
-                <FailedSourcesDisplay failedSources={failedSources} />
-              </div>
-              <div className="flex items-center gap-4">
-                {/* 流式/聚合切换 */}
-                <label className="flex items-center gap-2 cursor-pointer select-none">
-                  <span className="text-sm text-gray-700 dark:text-gray-300">流式</span>
-                  <div className="relative">
-                    <input
-                      type="checkbox"
-                      className="sr-only peer"
-                      checked={streamEnabled}
-                      onChange={() => setStreamEnabled(!streamEnabled)}
-                    />
-                    <div className="w-9 h-5 bg-gray-300 rounded-full peer-checked:bg-green-500 transition-colors dark:bg-gray-600"></div>
-                    <div className="absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-4"></div>
-                  </div>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer select-none">
-                  <span className="text-sm text-gray-700 dark:text-gray-300">聚合</span>
-                  <div className="relative">
-                    <input
-                      type="checkbox"
-                      className="sr-only peer"
-                      checked={viewMode} // true 表示聚合
-                      onChange={() => setViewMode(!viewMode)}
-                    />
-                    <div className="w-9 h-5 bg-gray-300 rounded-full peer-checked:bg-green-500 transition-colors dark:bg-gray-600"></div>
-                    <div className="absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-4"></div>
-                  </div>
-                </label>
-              </div>
-            </div>
-
-            <div
-              key={`search-results-${viewMode}`}
-              className="justify-start grid grid-cols-3 gap-x-2 gap-y-14 sm:gap-y-20 px-0 sm:px-2 sm:grid-cols-[repeat(auto-fill,_minmax(11rem,_1fr))] sm:gap-x-8"
-            >
-              {viewMode
-                ? filteredAggregatedResults.map(([mapKey, group], index) => (
-                    <div key={`agg-${mapKey}-${index}`} className="w-full">
-                      <VideoCard
-                        from="search"
-                        items={group}
-                        query={searchQuery.trim() !== group[0].title ? searchQuery.trim() : ''}
+            <section className='mb-12'>
+              <div className='mb-3 flex items-center justify-between'>
+                <div className='flex items-center gap-4'>
+                  <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+                    搜索结果
+                  </h2>
+                  <FailedSourcesDisplay failedSources={failedSources} />
+                </div>
+                <div className='flex items-center gap-4'>
+                  {/* 流式/聚合切换 */}
+                  <label className='flex items-center gap-2 cursor-pointer select-none'>
+                    <span className='text-sm text-gray-700 dark:text-gray-300'>
+                      流式
+                    </span>
+                    <div className='relative'>
+                      <input
+                        type='checkbox'
+                        className='sr-only peer'
+                        checked={streamEnabled}
+                        onChange={() => setStreamEnabled(!streamEnabled)}
                       />
+                      <div className='w-9 h-5 bg-gray-300 rounded-full peer-checked:bg-green-500 transition-colors dark:bg-gray-600'></div>
+                      <div className='absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-4'></div>
                     </div>
-                  ))
-                : searchResults
-                    .filter((item) => {
-                      // 来源筛选：如果没有选择任何来源（filterSources.length === 0），默认显示全部；如果选择了来源，只保留包含至少一个选中来源的影片
-                      const sourceMatch = filterSources.length === 0 ||
-                        filterSources.includes(item.source_name);
-                      const titleMatch = selectedTitles.length === 0 || selectedTitles.includes(item.title);
-                      const yearMatch = selectedYears.length === 0 || selectedYears.includes(item.year);
-                      return sourceMatch && titleMatch && yearMatch;
-                    })
-                    .map((item, index) => (
-                      <div key={`all-${item.source}-${item.id}-${index}`} className="w-full">
+                  </label>
+                  <label className='flex items-center gap-2 cursor-pointer select-none'>
+                    <span className='text-sm text-gray-700 dark:text-gray-300'>
+                      聚合
+                    </span>
+                    <div className='relative'>
+                      <input
+                        type='checkbox'
+                        className='sr-only peer'
+                        checked={viewMode} // true 表示聚合
+                        onChange={() => setViewMode(!viewMode)}
+                      />
+                      <div className='w-9 h-5 bg-gray-300 rounded-full peer-checked:bg-green-500 transition-colors dark:bg-gray-600'></div>
+                      <div className='absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-4'></div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              {/* 筛选组件弹窗 */}
+              {showResults && searchResults.length > 0 && (
+                <div className='flex gap-3 flex-wrap mb-7 max-w-[100%] mx-auto'>
+                  <FilterOptions
+                    openFilter={openFilter}
+                    setOpenFilter={setOpenFilter}
+                    onClearFilters={handleClearFilters}
+                    sourceOptions={sourceOptions}
+                    filterSources={filterSources}
+                    setFilterSources={setFilterSources}
+                    titleOptions={titleOptions}
+                    selectedTitles={selectedTitles}
+                    setSelectedTitles={setSelectedTitles}
+                    yearOptions={yearOptions}
+                    selectedYears={selectedYears}
+                    setSelectedYears={setSelectedYears}
+                    sortField={sortField}
+                    onSortFieldChange={handleSortFieldChange}
+                    sortOrder={sortOrder}
+                    onSortOrderChange={setSortOrder}
+                    sortOptions={[
+                      { value: 'sources', label: '按源数量' },
+                      { value: 'year', label: '按年份' },
+                      { value: 'episodes', label: '按集数' },
+                    ]}
+                  />
+                </div>
+              )}
+
+              {/* 精确匹配结果 */}
+              <div
+                key={`search-results-${viewMode}`}
+                className='justify-start grid grid-cols-3 gap-x-2 gap-y-14 sm:gap-y-20 px-0 sm:px-2 sm:grid-cols-[repeat(auto-fill,_minmax(11rem,_1fr))] sm:gap-x-8'
+              >
+                {displayedExactResults.map(([mapKey, group], index) => {
+                  if (viewMode) {
+                    return (
+                      <div key={`agg-${mapKey}-${index}`} className='w-full'>
+                        <VideoCard
+                          from='search'
+                          items={group}
+                          query={
+                            searchQuery.trim() !== group[0].title
+                              ? searchQuery.trim()
+                              : ''
+                          }
+                        />
+                      </div>
+                    );
+                  } else {
+                    const item = group[0];
+                    return (
+                      <div key={`all-${mapKey}-${index}`} className='w-full'>
                         <VideoCard
                           id={item.id}
-                          title={item.title}
+                          title={item.title || ''}
                           poster={item.poster}
-                          episodes={item.episodes.length}
+                          episodes={item.episodes ? item.episodes.length : 0} // 转为 number
                           source={item.source}
                           source_name={item.source_name}
                           douban_id={item.douban_id}
-                          query={searchQuery.trim() !== item.title ? searchQuery.trim() : ''}
+                          query={
+                            searchQuery.trim() !== item.title
+                              ? searchQuery.trim()
+                              : ''
+                          }
                           year={item.year}
-                          from="search"
-                          type={item.episodes.length > 1 ? 'tv' : 'movie'}
+                          from='search'
+                          type={
+                            item.episodes && item.episodes.length > 1
+                              ? 'tv'
+                              : 'movie'
+                          }
                         />
                       </div>
-                    ))}
-              {searchResults.length === 0 && (
-                <div className="col-span-full text-center text-gray-500 py-8 dark:text-gray-400">未找到相关结果</div>
-              )}
-            </div>
-          </section>
+                    );
+                  }
+                })}
 
+                {sortedAggregatedResults.exact.length === 0 &&
+                  sortedAggregatedResults.others.length === 0 && (
+                    <div className='col-span-full text-center text-gray-500 py-8 dark:text-gray-400'>
+                      未找到相关结果
+                    </div>
+                  )}
+
+                {/* 加载更多指示器 - 精确匹配结果 */}
+                {hasMoreExact && (
+                  <div
+                    ref={loadingMoreExactRef}
+                    className='col-span-full flex justify-center py-8'
+                  >
+                    <div className='flex items-center gap-2 text-gray-500 dark:text-gray-400'>
+                      <div className='animate-spin rounded-full h-5 w-5 border-b-2 border-green-500'></div>
+                      <span className='text-sm'>加载中...</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 更多结果 */}
+              {sortedAggregatedResults.others.length > 0 && (
+                <div className='mt-8'>
+                  <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200 mb-7'>
+                    更多结果
+                  </h2>
+                  <div className='justify-start grid grid-cols-3 gap-x-2 gap-y-14 sm:gap-y-20 px-0 sm:px-2 sm:grid-cols-[repeat(auto-fill,_minmax(11rem,_1fr))] sm:gap-x-8'>
+                    {displayedOthersResults.map(([mapKey, group], index) => {
+                      if (viewMode) {
+                        return (
+                          <div
+                            key={`agg-others-${mapKey}-${index}`}
+                            className='w-full'
+                          >
+                            <VideoCard
+                              from='search'
+                              items={group}
+                              query={
+                                searchQuery.trim() !== group[0].title
+                                  ? searchQuery.trim()
+                                  : ''
+                              }
+                            />
+                          </div>
+                        );
+                      } else {
+                        const item = group[0];
+                        return (
+                          <div
+                            key={`all-others-${mapKey}-${index}`}
+                            className='w-full'
+                          >
+                            <VideoCard
+                              id={item.id}
+                              title={item.title || ''}
+                              poster={item.poster}
+                              episodes={
+                                item.episodes ? item.episodes.length : 0
+                              } // 转为 number
+                              source={item.source}
+                              source_name={item.source_name}
+                              douban_id={item.douban_id}
+                              query={
+                                searchQuery.trim() !== item.title
+                                  ? searchQuery.trim()
+                                  : ''
+                              }
+                              year={item.year}
+                              from='search'
+                              type={
+                                item.episodes && item.episodes.length > 1
+                                  ? 'tv'
+                                  : 'movie'
+                              }
+                            />
+                          </div>
+                        );
+                      }
+                    })}
+
+                    {/* 加载更多指示器 - 其他结果 */}
+                    {hasMoreOthers && !hasMoreExact && (
+                      <div
+                        ref={loadingMoreOthersRef}
+                        className='col-span-full flex justify-center py-8'
+                      >
+                        <div className='flex items-center gap-2 text-gray-500 dark:text-gray-400'>
+                          <div className='animate-spin rounded-full h-5 w-5 border-b-2 border-green-500'></div>
+                          <span className='text-sm'>加载中...</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
           ) : searchHistory.length > 0 ? (
-            <section className="mb-12">
-              <h2 className="mb-4 text-xl font-bold text-gray-800 text-left dark:text-gray-200">
+            <section className='mb-12'>
+              <h2 className='mb-4 text-xl font-bold text-gray-800 text-left dark:text-gray-200'>
                 搜索历史
                 {searchHistory.length > 0 && (
                   <button
                     onClick={() => clearSearchHistory()}
-                    className="ml-3 text-sm text-gray-500 hover:text-red-500 transition-colors dark:text-gray-400 dark:hover:text-red-500"
+                    className='ml-3 text-sm text-gray-500 hover:text-red-500 transition-colors dark:text-gray-400 dark:hover:text-red-500'
                   >
                     清空
                   </button>
                 )}
               </h2>
-              <div className="flex flex-wrap gap-2">
+              <div ref={historyRef} className='flex flex-wrap gap-2'>
                 {searchHistory.map((item, index) => (
-                  <div key={`history-${item}-${index}`} className="relative group">
+                  <div
+                    key={`history-${item}-${index}`}
+                    className='relative group'
+                  >
                     <button
                       onClick={() => {
-                        setSearchQuery(item);
-                        // 构建包含超时参数的URL
-                        const urlParams = new URLSearchParams();
-                        urlParams.set('q', item.trim());
-                        // 添加超时时间参数
-                        const timeoutSeconds = getRequestTimeout();
-                        urlParams.set('timeout', timeoutSeconds.toString());
-                        router.push(`/search?${urlParams.toString()}`);
+                        if (selectedHistoryItem === item) {
+                          // 第二次点击触发搜索
+                          handleSearch(undefined, item);
+                        } else {
+                          // 第一次点击，选中历史项
+                          setSearchQuery(item);
+                          setSelectedHistoryItem(item);
+                        }
                       }}
-                      className="px-4 py-2 bg-gray-500/10 hover:bg-gray-300 rounded-full text-sm text-gray-700 transition-colors duration-200 dark:bg-gray-700/50 dark:hover:bg-gray-600 dark:text-gray-300"
+                      className={`px-4 py-2 rounded-full text-sm transition-colors duration-200 ${
+                        selectedHistoryItem === item
+                          ? 'bg-green-500/20 text-green-600 dark:bg-green-600/30 dark:text-green-300'
+                          : 'bg-gray-500/10 hover:bg-gray-300 text-gray-700 dark:bg-gray-700/50 dark:hover:bg-gray-600 dark:text-gray-300'
+                      }`}
                     >
                       {item}
                     </button>
-                    <button
-                      aria-label="删除搜索历史"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        e.preventDefault();
-                        deleteSearchHistory(item);
-                      }}
-                      className="absolute -top-1 -right-1 w-4 h-4 opacity-0 group-hover:opacity-100 bg-gray-400 hover:bg-red-500 text-white rounded-full flex items-center justify-center text-[10px] transition-colors"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
+
+                    {/* 删除按钮 */}
+                    {selectedHistoryItem === item ? (
+                      <button
+                        aria-label='删除搜索历史'
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          e.preventDefault();
+                          deleteSearchHistory(item);
+                          if (selectedHistoryItem === item)
+                            setSelectedHistoryItem(null);
+                        }}
+                        className='absolute -top-1 -right-1 w-4 h-4 bg-gray-400 hover:bg-red-500 text-white rounded-full flex items-center justify-center text-[10px] transition-colors'
+                      >
+                        <X className='w-3 h-3' />
+                      </button>
+                    ) : (
+                      <button
+                        aria-label='删除搜索历史'
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          e.preventDefault();
+                          deleteSearchHistory(item);
+                        }}
+                        className='absolute -top-1 -right-1 w-4 h-4 opacity-0 group-hover:opacity-100 bg-gray-400 hover:bg-red-500 text-white rounded-full flex items-center justify-center text-[10px] transition-colors'
+                      >
+                        <X className='w-3 h-3' />
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -589,11 +1033,13 @@ function SearchPageClient() {
       <button
         onClick={scrollToTop}
         className={`fixed bottom-20 md:bottom-6 right-6 z-[500] w-12 h-12 bg-green-500/90 hover:bg-green-500 text-white rounded-full shadow-lg backdrop-blur-sm transition-all duration-300 ease-in-out flex items-center justify-center group ${
-          showBackToTop ? 'opacity-100 translate-y-0 pointer-events-auto' : 'opacity-0 translate-y-4 pointer-events-none'
+          showBackToTop
+            ? 'opacity-100 translate-y-0 pointer-events-auto'
+            : 'opacity-0 translate-y-4 pointer-events-none'
         }`}
-        aria-label="返回顶部"
+        aria-label='返回顶部'
       >
-        <ChevronUp className="w-6 h-6 transition-transform group-hover:scale-110" />
+        <ChevronUp className='w-6 h-6 transition-transform group-hover:scale-110' />
       </button>
     </PageLayout>
   );

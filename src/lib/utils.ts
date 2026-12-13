@@ -32,32 +32,49 @@ function getDoubanImageProxyConfig(): {
 export function processImageUrl(originalUrl: string): string {
   if (!originalUrl) return originalUrl;
 
+  const normalizedUrl = originalUrl.trim();
+
+  // 已经是本地代理、内联资源或本地资源时，直接返回
+  if (
+    normalizedUrl.startsWith('/api/image-proxy?url=') ||
+    normalizedUrl.startsWith('data:') ||
+    normalizedUrl.startsWith('blob:') ||
+    normalizedUrl.startsWith('/')
+  ) {
+    return normalizedUrl;
+  }
+
+  // HTTPS 页面下直接加载 http 图片会触发 Mixed Content，统一走服务端代理兜底
+  if (normalizedUrl.startsWith('http://')) {
+    return `/api/image-proxy?url=${encodeURIComponent(normalizedUrl)}`;
+  }
+
   // 仅处理豆瓣图片代理
-  if (!originalUrl.includes('doubanio.com')) {
-    return originalUrl;
+  if (!normalizedUrl.includes('doubanio.com')) {
+    return normalizedUrl;
   }
 
   const { proxyType, proxyUrl } = getDoubanImageProxyConfig();
   switch (proxyType) {
     case 'server':
-      return `/api/image-proxy?url=${encodeURIComponent(originalUrl)}`;
+      return `/api/image-proxy?url=${encodeURIComponent(normalizedUrl)}`;
     case 'img3':
-      return originalUrl.replace(/img\d+\.doubanio\.com/g, 'img3.doubanio.com');
+      return normalizedUrl.replace(/img\d+\.doubanio\.com/g, 'img3.doubanio.com');
     case 'cmliussss-cdn-tencent':
-      return originalUrl.replace(
+      return normalizedUrl.replace(
         /img\d+\.doubanio\.com/g,
         'img.doubanio.cmliussss.net'
       );
     case 'cmliussss-cdn-ali':
-      return originalUrl.replace(
+      return normalizedUrl.replace(
         /img\d+\.doubanio\.com/g,
         'img.doubanio.cmliussss.com'
       );
     case 'custom':
-      return `${proxyUrl}${encodeURIComponent(originalUrl)}`;
+      return `${proxyUrl}${encodeURIComponent(normalizedUrl)}`;
     case 'direct':
     default:
-      return originalUrl;
+      return normalizedUrl;
   }
 }
 
@@ -122,23 +139,38 @@ export async function getVideoResolutionFromM3u8(m3u8Url: string): Promise<{
         ) {
           clearTimeout(timeout);
           const width = video.videoWidth;
-          if (width && width > 0) {
+          const height = video.videoHeight;
+          if ((width && width > 0) || (height && height > 0)) {
             hls.destroy();
             video.remove();
 
-            // 根据视频宽度判断视频质量等级，使用经典分辨率的宽度作为分割点
+            // 优先按高度判定：采集站大量 1920x800 的裁边片，只看宽度会被
+            // 误标成 1080p，实际只有 720p 级别；高度已知时不做宽度兜底，
+            // 否则 1280x360 这类矮画幅会被抬成 720p。
             const quality =
-              width >= 3840
-                ? '4K' // 4K: 3840x2160
+              height > 0
+                ? height >= 2160
+                  ? '4K'
+                  : height >= 1440
+                  ? '2K'
+                  : height >= 1080
+                  ? '1080p'
+                  : height >= 720
+                  ? '720p'
+                  : height >= 480
+                  ? '480p'
+                  : 'SD'
+                : width >= 3840
+                ? '4K'
                 : width >= 2560
-                ? '2K' // 2K: 2560x1440
+                ? '2K'
                 : width >= 1920
-                ? '1080p' // 1080p: 1920x1080
+                ? '1080p'
                 : width >= 1280
-                ? '720p' // 720p: 1280x720
+                ? '720p'
                 : width >= 854
                 ? '480p'
-                : 'SD'; // 480p: 854x480
+                : 'SD';
 
             resolve({
               quality,
@@ -238,14 +270,14 @@ export function cleanHtmlTags(text: string): string {
  */
 export function getRequestTimeout(): number {
   if (typeof window === 'undefined') {
-    return 3; // 服务器端返回默认值
+    return 30; // 服务器端返回默认值
   }
   
   try {
     const savedTimeout = localStorage.getItem('requestTimeout');
     if (savedTimeout) {
       const timeoutSeconds = parseInt(savedTimeout, 10);
-      if (!isNaN(timeoutSeconds) && timeoutSeconds >= 1 && timeoutSeconds <= 30) {
+      if (!isNaN(timeoutSeconds) && timeoutSeconds >= 1 && timeoutSeconds <= 60) {
         return timeoutSeconds;
       }
     }
@@ -253,5 +285,5 @@ export function getRequestTimeout(): number {
     console.warn('Failed to read timeout from localStorage:', error);
   }
   
-  return 3; // 默认3秒
+  return 30; // 默认30秒
 }
